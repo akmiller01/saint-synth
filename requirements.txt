@@ -1,0 +1,7 @@
+# Torch (AMD ROCm 7.1 wheels) — plain PyPI torch is CUDA-only and won't use the GPU.
+# Install with:
+#   pip install torch --index-url https://download.pytorch.org/whl/rocm7.1
+torch==2.13.0+rocm7.1
+numpy==2.5.5
+pandas==3.1.1
+scipy==1.18.1
