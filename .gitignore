@@ -224,3 +224,6 @@ __marimo__/
 
 # Local context files
 context/
+
+# Local downloaded data
+data/
