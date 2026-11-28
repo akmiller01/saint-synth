@@ -216,7 +216,7 @@ pass with a different seed before giving up.
 
 Validity, statistical fidelity, and identity erasure are measured against the same
 `census_county.csv` (2023 ACS county estimates, 3,211 rows × 8 columns) that the
-char-RNN baseline was evaluated on — see the two blog posts on
+char-RNN baseline was evaluated on — see the blog posts on
 [akmiller01.github.io](https://akmiller01.github.io) for the full write-ups.
 
 **At temperature 0.8**, default model (~2.2M total params, dim 128, depth 3, 64 quantile bins),
@@ -241,6 +241,26 @@ identity erasure (0 exact matches, ~0 reused names), while matching its marginal
 (KS ~0.06–0.08 vs 0.048). It is not a free win: marginal KS stays slightly above the
 RNN's and the corr score is seed-sensitive. Larger models (dim 192 / depth 4, 2.9M
 params) and more bins (128) both came out worse at this dataset size (3,211 rows).
+
+### Scaling to tract-level data
+
+On 77,610 tract-level rows (2023 ACS, `scripts/download_tract.py`), with the char-RNN
+trained under the same budget (hidden 256, 950k params, 3,000 steps) — same pipeline,
+same overshoot, same seed:
+
+| | char-RNN h=256 | saint (5,000 steps) |
+| --- | --- | --- |
+| Valid | 100% | 100% |
+| Mean KS | 0.069 | 0.061 |
+| corr. Frob. | **0.061** | 0.091 |
+| Exact match | 0.000 | 0.000 |
+| Geo-name reuse | 0.000 | 0.000 |
+
+More data helps both — the saint's Frob dropped from 0.237 to 0.091, the RNN's from
+0.190 to 0.061 — but the flat character-stream RNN still wins on joint structure at
+tract scale, the difference the single-dataset comparison didn't fully capture.
+The typed model's best bet is small datasets with expensive evaluation budgets; for
+larger corpora the simpler RNN is the stronger tool.
 
 ---
 
@@ -311,8 +331,9 @@ tests/
   statistical approximation, never a substitute for a DP budget.
 - **The leakage filter is heuristic.** Exact-row matching and identity-like string
   value match catch the obvious leaks; they do not catch every near-duplicate.
-- **3,211 rows is still small** for a ~2.2M-parameter model. More data would likely
-  help marginal distributions and correlation fidelity alike.
+- **3,211-row datasets are too small to put the typed model past the RNN** — both
+  benefit from more data, but the char-RNN is the stronger tool at tract scale
+  (see [Expected quality](#expected-quality)).
 
 ---
 
