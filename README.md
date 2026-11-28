@@ -19,6 +19,30 @@ validate → leak-filter → trim → write CSV — is one command.
 
 ---
 
+## Origin and attribution
+
+The architecture here is **SAINT** — "Improved Neural Networks for Tabular Data via
+Row Attention and Contrastive Pre-Training", Somepalli, Goldblum, Schwarzschild,
+Bruss, Goldstein (2021), [arXiv:2106.01342](https://arxiv.org/abs/2106.01342). The
+official PyTorch implementation is
+[somepago/saint](https://github.com/somepago/saint) (Apache-2.0), which implements
+SAINT-i (column attention), SAINT-s (row attention) and SAINT (`colrow` — full
+column + row attention). That repository was archived by its author in March 2026
+and is now read-only.
+
+This project is a **from-scratch implementation** of the same architecture,
+adapted for generation rather than context-embedding prediction: per-column scalar
+MLP embeddings for numeric features, a shared category-token table for categorical
+features, full bidirectional row-level attention over the cells, and column-level
+cross-row attention — the same building blocks as SAINT, wired to a left-to-right
+generation objective that SAINT's context-embedding pipeline is not built for.
+No `saint` code is imported or copied; the paper's design and the model the paper
+popularized are where the inspiration and the family resemblance come from. The
+SAINT codebase is Apache-2.0; so is this project, but they are independent
+implementations.
+
+---
+
 ## Quick start
 
 ```bash
@@ -139,7 +163,7 @@ Prints the comparison table and (with `--out report.json`) saves the metrics JSO
 ### Architecture
 
 Each row is represented as a typed cell stream — one cell per column — processed by
-a saint-style transformer adapted for generation:
+a saint-style transformer (see [Origin and attribution](#origin-and-attribution)) adapted for generation:
 
 - **Numeric columns**: per-column scalar MLP over the standardized value
   ((v − mean) / std). The learned head predicts a categorical over quantile bins

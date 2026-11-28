@@ -1,7 +1,12 @@
 """Saint-style typed cell model for synthetic tabular generation.
 
-This is the saint architecture adapted for *generation* rather than context
-embedding prediction:
+This is a from-scratch implementation of SAINT (Somepalli, Goldblum,
+Schwarzschild, Bruss, Goldstein, 2021 — arXiv:2106.01342) adapted for
+*generation* rather than context embedding prediction. The canonical PyTorch
+implementation is somepago/saint (Apache-2.0, archived March 2026).
+
+Each row is represented as a typed cell stream — one cell per column — and
+processed by a saint-style transformer adapted for generation:
 
 - Numeric columns: per-column scalar MLP over the normalized value.
 - Low-cardinality string columns (categorical): a shared category-token
@@ -11,8 +16,9 @@ embedding prediction:
 - Row-level attention: bidirectional transformer over the row's cells.
 - Column-level attention: per-cell cross-row (batch) attention, so each cell
   carries context of the dataset being generated.
-- Training objective: dense-masked reconstruction (saint's denoising path) —
-  mask a random fraction of cells per row, supervise per-cell heads.
+- Training objective: committed-prefix masking (saint's denoising path,
+  adapted to the decode-time pattern) — commit a random prefix of cells,
+  mask the suffix, supervise the masked cells.
 - Decoding: cells are committed left-to-right and the model is re-evaluated at
   each commitment — the causal discipline that made earlier masked-decode
   designs unusable.
