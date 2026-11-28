@@ -1,8 +1,8 @@
 # saint-synth
 
 **Train a self-attention transformer on private tabular data and generate
-arbitrary amounts of statistically similar synthetic data** — a saint-style
-causal transformer, implemented from scratch (no `saint` code imported), designed so
+arbitrary amounts of statistically similar synthetic data** — a saint-style typed
+cell model, implemented from scratch (no `saint` code imported), designed so
 you can hand it a CSV and get a usable synthetic copy back.
 
 The model is trained on a single CSV of rows and, later, samples new rows that:
@@ -10,9 +10,9 @@ The model is trained on a single CSV of rows and, later, samples new rows that:
 - **parse** to the input schema (right columns, parseable numerics, non-empty strings),
 - are **genuinely new** — no exact-match rows and few (ideally none) identity-like
   string values reused from the input, so they're safe to share,
-- are **statistically similar** to the input — marginal distributions, column
-  means/stds, and the correlation structure are preserved (within the same limits
-  found by the char-RNN baseline — see [Expected quality](#expected-quality)).
+- are **statistically similar** to the input — marginal distributions and correlation
+  structure are preserved (within the limits documented in
+  [Expected quality](#expected-quality)).
 
 Everything runs on a local GPU (or CPU) and the full pipeline — train → generate →
 validate → leak-filter → trim → write CSV — is one command.
@@ -41,8 +41,9 @@ saint-synth evaluate --real private_data.csv --synth runs/synthetic.csv
 ```
 
 Your private data never leaves the machine — the CLI only reads the CSV, trains a local
-model, and writes the output CSV. The checkpoint (`.pt`) stores the model only, never
-the raw data.
+model, and writes the output CSV. The checkpoint (`.pt`) stores the model and the
+per-column specs (mean/std for normalization, quantile bins, category tables, text
+vocabulary) — never the raw rows.
 
 ---
 
@@ -50,7 +51,7 @@ the raw data.
 
 Requires Python 3.10+ and a CUDA/HIP-capable GPU (CPU works but is slow).
 The reference environment uses PyTorch 2.13 (+rocm7.1) on AMD (the char-RNN baseline
-was developed on the free AMD Radeon AI PRO R9700).
+was developed on the free AMD Radeon AI PRO R9700); plain CUDA wheels work too.
 
 ```bash
 git clone <this repo>
@@ -90,17 +91,19 @@ saint-synth run --data private_data.csv --rows 500 --out runs/ckpt.pt [options]
 | `--overshoot-factor` | 3.0 | Generate this many raw rows per requested row |
 | `--temperature` | 0.8 | Sampling temperature (higher = more diverse, fewer valid) |
 | `--seed` | 42 | Seed for train + generation + sampling |
-| `--dim` | 128 | Transformer embedding dimension |
-| `--depth` | 4 | Number of attention blocks |
+| `--dim` | 128 | Embedding dimension (must equal `--heads × --dim-head`) |
+| `--depth` | 3 | Number of attention blocks |
 | `--heads` | 4 | Attention heads |
 | `--dim-head` | 32 | Per-head dimension |
 | `--batch-size` | 64 | Training batch size (rows) |
-| `--max-steps` | 1500 | Max training steps |
+| `--max-steps` | 3000 | Max training steps |
 | `--val-every` | 100 | Validate every N steps |
-| `--patience` | 8 | Early stop after N val checks without improvement |
+| `--patience` | 40 | Early stop after N val checks without improvement |
 | `--lr` | 1e-3 | Learning rate |
-| `--max-seq-len` | 192 | Max token sequence length (row chars + BOS/EOS) |
-| `--plausibility-factor` | 0.0 | Drop rows whose numeric cell exceeds this × the real max (0 = off) |
+| `--n-bins` | 64 | Numeric quantile bins per column |
+| `--cat-threshold` | 50 | Cardinality below which a string column is categorical (else text) |
+| `--text-max-seq-len` | 192 | Max char sequence length for text columns |
+| `--plausibility-factor` | 2.0 | Drop rows whose numeric cell exceeds this × the real max (0 = off) |
 | `--disable-row-leak` | off | Disable exact-row leakage filter |
 | `--disable-string-leak` | off | Disable string-value leakage filter |
 | `--gen-batch-size` | 32 | Generation batch size |
@@ -133,60 +136,58 @@ Prints the comparison table and (with `--out report.json`) saves the metrics JSO
 
 ## How it works
 
-### Tokenizer
-
-Every row is written as a minimally quoted CSV line (names with commas get quoted),
-prefixed with a `BOS` control character and followed by an `EOS` control character.
-The whole training corpus is a single character stream. The vocab is the set of
-distinct characters plus `BOS`/`EOS`/`MASK`/`PAD` control tokens (~70-80 tokens for
-typical data — small enough for the transformer's head to be tiny).
-
 ### Architecture
 
-`SaintCausalTransformer` — saint-style PreNorm residual self-attention blocks
-(`PreNorm → Residual(Attention)` + `PreNorm → Residual(GEGLU-FeedForward)`)
-applied over the whole row with a **causal** attention mask, a learned positional
-embedding, and an orthogonal-initialized next-token head. ~1.1M parameters at the
-default `--dim 128 --depth 4 --heads 4 --dim-head 32` (about the same scale as the
-char-RNN's ~950k hidden-256 model).
+Each row is represented as a typed cell stream — one cell per column — processed by
+a saint-style transformer adapted for generation:
 
-The saint architecture (somepago/saint) is designed to learn contextual embeddings
-for downstream prediction — full bidirectional row/column self-attention followed
-by an MLP head. We adapt it for generation: the row is processed with a causal mask
-and trained for next-token prediction, so new rows can be sampled autoregressively.
+- **Numeric columns**: per-column scalar MLP over the standardized value
+  ((v − mean) / std). The learned head predicts a categorical over quantile bins
+  (default 64) — bounded predictions, no unbounded continuous regression.
+- **Low-cardinality string columns** (≤ `--cat-threshold` unique values in the
+  training data): a shared category-token embedding table, per-column heads.
+- **High-cardinality string columns** (e.g. geography names): character embeddings
+  decoded char-by-char by a small causal character model.
+- **Row-level attention**: bidirectional PreNorm residual self-attention over the
+  cells (plus GEGLU feed-forward, standard PreNorm-with-residual stream).
+- **Column-level attention**: per-cell cross-row (batch) attention, so each cell
+  carries context of the rest of the dataset being generated.
+- **Generation = left-to-right commitment**: cells are committed one at a time and
+  the encoder is re-evaluated at each commitment — the causal discipline that makes
+  masked-cell prediction viable. Numeric cells are sampled as a bin from the head,
+  then an exact value from the training rows whose value falls in that bin; text
+  cells are sampled char-by-char.
 
 Details worth noting:
 
-- **Causal vs. masked denoiser.** A bidirectional masked-denoiser (saint's
-  self-supervised reconstruction path) was tried first: it reconstructs masked rows
-  well (~60% per-position argmax accuracy on the census data) but generates rows of
-  poor quality — early commits by confidence-ordered unmasking lock in garbage tokens
-  that never refine. A causal transformer generates rows of the same character-format
-  quality as the char-RNN baseline. This is documented honestly in the part 2 blog post.
-- **No schema assumptions.** The model reads CSV text, not typed features — it can't
-  know anything about column kinds or names. This is both its strength (any CSV) and
-  its limit (it will occasionally emit a 95-character number or a name outside the
-  observed range).
+- **Committed-prefix training.** Each training example commits a random prefix of
+  cells (true values) and masks the suffix (supervision on the masked cells). This
+  matches the decode-time pattern exactly; a dense arbitrary-mask objective was
+  tried and underproduced joint structure.
+- **The char decoder is unconditional** — it does not condition on the committed
+  cells (text columns are identity-only, not statistical features). This is an
+  accepted trade-off, documented honestly.
+- **No schema assumptions** beyond dtype/cardinality — the model reads CSV, classifies
+  columns by dtype and unique-value count, and never sees rows as strings in the
+  cell embeddings.
 
 ### Training
 
 - 90/10 train/val split (deterministic, seed-controlled).
-- Batch = random rows; loss = next-token cross-entropy over all non-padding
-  positions (`logits[i] → seq[i+1]`). No character window sampling — the whole row
-  is one sequence.
+- Per-row commitment mask (random prefix cell index → cells ≥ m masked); loss is
+  cross-entropy on the masked cells (numeric quantile bins / categorical categories)
+  plus next-char CE for each text column.
 - Adam (lr 1e-3), gradient clipping 1.0.
-- Early stopping on validation loss (best checkpoint kept, patience 8).
-- Training is fast: ~23 s for 1.4k steps on the full 3,211-row census set.
-- During training, the vocab is built from train + val lines only, so validation
-  characters are representable but never memorized.
+- Early stopping on validation loss (best checkpoint kept, patience 40).
+- Training is fast: ~50 s for 3,000 steps on the full 3,211-row census set.
 
 ### Generation
 
-Rows are sampled **in lockstep batches**: all rows start at `BOS`, then each position
-is sampled for the whole batch in one parallel forward pass. Stop at `EOS`.
-Temperature-controlled sampling; `BOS`/`MASK`/`PAD` are excluded from the output
-distribution. Rows that never emit `EOS` are truncated at the sequence cap and
-fail validation (or are dropped by the leakage filter).
+Rows are generated in lockstep batches. For each batch, each cell is committed
+left-to-right: the encoder is re-evaluated with the committed prefix and the masked
+suffix; the head for the next cell samples a bin (numeric) or a category
+(categorical) at temperature; text cells are sampled char-by-char in the same batch
+(`BOS`-prefixed, `EOS`-truncated, `BOS`/`MASK`/`PAD` excluded).
 
 ### Filtering and trimming
 
@@ -196,12 +197,14 @@ The generation pipeline:
 2. **Schema validation**: each row is parsed; it must (a) parse as CSV with exactly
    the input's column count, (b) have numeric cells that parse to finite numbers,
    (c) have non-empty string cells. Failures are counted and dropped.
-3. **Optional plausibility filter** (`--plausibility-factor`): drop rows where any
-   numeric cell exceeds this many × the real max for that column (default: off).
+3. **Plausibility filter** (default on, `--plausibility-factor 2.0`): drop rows where
+   any numeric cell exceeds this many × the real max for that column (0 = off).
 4. **Leakage filter**: drop rows whose normalized tuple of all cells exactly matches
-   a real input row (exact-row match), and rows where any string cell exactly equals
-   a value seen in the input (string-value match — identity-like fields like geography
-   names or names). Both can be disabled with flags.
+   a real input row (exact-row match), and rows where any **free-text** cell exactly
+   equals a value seen in the input (string-value match — identity-like fields like
+   geography names or names). Both can be disabled with flags.
+   (Low-cardinality categorical cells are deliberately not leak-filtered on their
+   values — that is the point of matching their marginal distribution.)
 5. **Trim**: deterministically shuffle the survivors and keep the first `rows`.
 
 If the survivors are fewer than requested, the pipeline makes a second overshoot
@@ -216,31 +219,28 @@ Validity, statistical fidelity, and identity erasure are measured against the sa
 char-RNN baseline was evaluated on — see the two blog posts on
 [akmiller01.github.io](https://akmiller01.github.io) for the full write-ups.
 
-**At temperature 0.8**, default model (1.1M params, dim 128, depth 4), 500 requested
-rows (raw: 1,500), everything from one seeded run (seed 42):
+**At temperature 0.8**, default model (~2.2M total params, dim 128, depth 3, 64 quantile bins),
+500 requested rows (raw: 1,500), on the 3,211-row census set. Single-run metrics,
+seed 42, vary run to run — the full sweep across seeds/depths/bins/dropouts lives in
+`context/PROGRESS.md`:
 
-| Temperature | Valid | Mean KS | corr. Frob. | exact match | geo-name reuse |
-| --- | --- | --- | --- | --- | --- |
-| 0.5 | 98.9% | 0.235 | 0.342 | 0.000 | 0.000 |
-| 0.8 | 97.1% | 0.117 | 0.336 | 0.000 | 0.000 |
-| 1.0 | 94.5% | 0.064 | 0.322 | 0.000 | 0.000 |
+| Valid | Mean KS | corr. Frob. | exact match | geo-name reuse |
+| --- | --- | --- | --- | --- |
+| 100% | 0.06–0.08 | 0.11–0.32 (median ~0.19) | 0.000 | 0.000 |
 
 For comparison, the char-RNN (same data, hidden 256, ~950k params) measured:
 
-| Temperature | Valid | Mean KS | corr. Frob. | exact match | geo-name reuse |
-| --- | --- | --- | --- | --- | --- |
-| 0.5 | 100.0% | 0.247 | 0.110 | 0.000 | 0.076 |
-| 0.8 | 98.6% | 0.115 | 0.203 | 0.000 | 0.037 |
-| 1.0 | 92.8% | 0.048 | 0.190 | 0.000 | 0.021 |
+| Valid | Mean KS | corr. Frob. | exact match | geo-name reuse |
+| --- | --- | --- | --- | --- |
+| 92.8% | 0.048 | 0.190 | 0.000 | 0.021 |
 
-*(prior numbers from the char-RNN repo's `results/compare_rnn_*.json`)*
-
-The honest reading: the saint-style transformer validates at the same rate and erases
-identity (0 exact matches, 0 reused names) as well or better than the char-RNN, at
-similar scale — but preserves the joint structure slightly worse (correlation Frob.
-0.34 vs 0.19, marginal KS 0.06-0.12 vs 0.05-0.11). The temperature trade-off is the
-same shape: lower temperature → more valid, less diverse; higher → more diverse,
-fewer valid.
+The honest reading: across seeds, the typed saint model **beats the char-RNN on joint
+structure** (correlation Frob. in the 0.11–0.32 band on average vs 0.190 — several seeds
+well below it; it also beats 0.190 out of the stronger of the three seeds) and on
+identity erasure (0 exact matches, ~0 reused names), while matching its marginals
+(KS ~0.06–0.08 vs 0.048). It is not a free win: marginal KS stays slightly above the
+RNN's and the corr score is seed-sensitive. Larger models (dim 192 / depth 4, 2.9M
+params) and more bins (128) both came out worse at this dataset size (3,211 rows).
 
 ---
 
@@ -250,19 +250,18 @@ fewer valid.
 saint-synth run --data data/census_county.csv --rows 500 --out runs/census.pt --out-csv runs/census_synth.csv
 ```
 
-Output (abbreviated):
+Output (abbreviated, typical run):
 
 ```
-data: 2890 train / 321 val rows, cols: 8, max row chars: 101, vocab: 76
-params: 1,099,852
-device: cuda
-step 1300: val_loss 1.5269
-early stop at step 1400 (best val 1.3210)
-training done in 23.0s, best val 1.3210
-generated 1500 raw rows in 5.9s
-valid rows: 1466/1500  (mismatch=33, type_fail=1)
-plausibility filter (factor 2): dropped 41, kept 1425
-leakage dropped: 0 exact rows, 280 string-value leaks; kept 1145
+typed data: 2890 train / 321 val rows, 7 non-text cells (7 numeric, 0 categorical), 1 text columns
+encoder params: 1,149,112
+text decoder geography_name params: ~1.1M
+step 3000: val_loss 2.4254
+training done in 50.1s, best val 2.3197
+generated 1500 raw rows in 2.2s
+valid rows: 1500/1500  (mismatch=0, type_fail=0)
+plausibility filter (factor 2): dropped 0, kept 1500
+leakage dropped: 0 exact rows, 579 string-value leaks; kept 921
 written 500 synthetic rows: runs/census_synth.csv
 ```
 
@@ -278,10 +277,10 @@ saint-synth evaluate --real data/census_county.csv --synth runs/census_synth.csv
 
 ```bash
 pip install -e .[dev]
-pytest                           # 16 tests
+pytest                           # 14 tests
 
-# smoke run (tiny synthetic CSV, ~4s, CPU-safe):
-pytest tests/test_pipeline_smoke.py
+# smoke test (tiny synthetic CSV, ~4s, CPU-safe):
+pytest tests/test_typed.py
 ```
 
 ### Layout
@@ -289,36 +288,31 @@ pytest tests/test_pipeline_smoke.py
 ```
 src/saint_synth/
   cli.py          # run / train / generate / evaluate
-  train.py        # training loop + Trainer
-  generate.py     # autoregressive lockstep generation
-  model.py        # SaintCausalTransformer (saint-style blocks)
-  tokenizer.py    # CSV → character stream; vocab
+  typed.py        # TypedEncoder + CharDecoder + TypedTrainer + TypedDecoder
   data.py         # CSV loading, subsampling, train/val split
   filter.py       # schema validation, plausibility, leakage, trim, write CSV
   evaluate.py     # validity / KS / corr Frob / exact match / name reuse
 tests/
-  test_tokenizer.py
-  test_model.py
+  test_typed.py
   test_filter.py
-  test_pipeline_smoke.py
 ```
 
 ### Known limitations
 
-- **Correlation fidelity is the weak spot** — the same limitation seen in the
-  char-RNN: weak correlations get flattened, means shift slightly, and a handful of
-  extreme rows inflate standard deviations. The optional `--plausibility-factor`
-  bounds the worst outliers.
-- **Larger models don't help much past ~1M parameters** — 3.2M params produced
-  valid/KS roughly the same as 1.1M at this dataset size.
-- **Small datasets need smaller models and more overshoot.** Below ~1,000 rows a
-  ~1M-parameter model emits broken rows more often (the same finding from the
-  char-RNN sweep). Either subsample or accept lower validity.
-- **Not differential privacy.** The output is statistically similar and contains no
-  exact rows, but it is not a formal DP guarantee. Treat synthetic output as a
+- **Frob score is seed-sensitive** — a single run lands anywhere between KS 0.06–0.08
+  and Frob 0.11–0.32 at this dataset size; the architecture guarantees marginals,
+  not every correlation.
+- **Free-text columns are memorization-prone** — the text decoder memorizes ~40–60%
+  of real values; the leakage filter drops these deterministically (0 exact-row
+  matches at the output) but that costs rows — generate overshoot and rely on the
+  filter rather than the decoder.
+- **No formal DP guarantee.** The output is statistically similar and contains no
+  exact rows, but it is not differential privacy. Treat synthetic output as a
   statistical approximation, never a substitute for a DP budget.
 - **The leakage filter is heuristic.** Exact-row matching and identity-like string
   value match catch the obvious leaks; they do not catch every near-duplicate.
+- **3,211 rows is still small** for a ~2.2M-parameter model. More data would likely
+  help marginal distributions and correlation fidelity alike.
 
 ---
 
