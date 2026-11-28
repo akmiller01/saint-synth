@@ -8,8 +8,7 @@ import pandas as pd
 
 from .data import load_csv
 from .filter import validate_rows, plausibility_filter, leakage_filter, trim, write_csv
-from .generate import generate_rows
-from .train import Trainer
+from .typed import TypedTrainer, generate_typed_rows, typed_to_lines
 from .evaluate import metrics_for, print_table
 
 
@@ -20,6 +19,15 @@ def _device():
 
 def _add_train_args(p):
     """Training-related options shared by `train` and `run`."""
+    p.add_argument("--n-bins", type=int, default=64, help="Numeric quantile bins")
+    p.add_argument("--cat-threshold", type=int, default=50,
+                   help="Categorical threshold on cardinality (typed model)")
+    p.add_argument("--mask-min-frac", type=float, default=0.15,
+                   help="Min per-row cell mask density (typed model)")
+    p.add_argument("--mask-max-frac", type=float, default=0.9,
+                   help="Max per-row cell mask density (typed model)")
+    p.add_argument("--text-max-seq-len", type=int, default=192,
+                   help="Max char sequence length for text columns (typed model)")
     p.add_argument("--val-frac", type=float, default=0.1, help="Validation fraction")
     p.add_argument("--dim", type=int, default=128, help="Embedding dimension")
     p.add_argument("--depth", type=int, default=3, help="Transformer depth")
@@ -27,7 +35,6 @@ def _add_train_args(p):
     p.add_argument("--dim-head", type=int, default=32, help="Per-head dimension")
     p.add_argument("--attn-dropout", type=float, default=0.1, help="Attention dropout")
     p.add_argument("--ff-dropout", type=float, default=0.1, help="Feed-forward dropout")
-    p.add_argument("--max-seq-len", type=int, default=192, help="Max token sequence length")
     p.add_argument("--batch-size", type=int, default=64, help="Rows per training batch")
     p.add_argument("--max-steps", type=int, default=1500, help="Max training steps")
     p.add_argument("--lr", type=float, default=1e-3, help="Learning rate")
@@ -49,11 +56,14 @@ def _generate_and_filter(checkpoint_path, data_csv, target_rows, out_csv,
     """Generate ~overshoot*target rows, validate, leak-filter, trim, write CSV."""
     device = device or _device()
     df = load_csv(data_csv)
+    free_text_cols = [c for c in df.columns if not pd.api.types.is_numeric_dtype(df[c]) and df[c].nunique() > 50]
 
     n_raw = max(target_rows, int(target_rows * overshoot_factor))
-    seqs, gen_meta = generate_rows(checkpoint_path, n_raw,
-                                   temperature=temperature, seed=seed,
-                                   device=device, batch_size=batch_size)
+    rows_raw, gen_meta = generate_typed_rows(checkpoint_path, n_raw,
+                                             temperature=temperature, seed=seed,
+                                             device=device, batch_size=batch_size)
+    seqs = typed_to_lines(rows_raw)
+    gen_meta["raw_rows_generated"] = len(seqs)
     print(f"generated {len(seqs)} raw rows in {gen_meta['elapsed_sec']:.1f}s")
 
     valid, v_report = validate_rows(seqs, df)
@@ -67,7 +77,8 @@ def _generate_and_filter(checkpoint_path, data_csv, target_rows, out_csv,
 
     kept, leak = leakage_filter(valid, df,
                                 exact_row_match=not disable_row_leak,
-                                string_value_match=not disable_string_leak)
+                                string_value_match=not disable_string_leak,
+                                free_text_cols=free_text_cols)
     print(f"leakage dropped: {leak['exact_match_dropped']} exact rows, "
           f"{leak['string_value_leak_dropped']} string-value leaks; kept {leak['kept']}")
 
@@ -75,15 +86,17 @@ def _generate_and_filter(checkpoint_path, data_csv, target_rows, out_csv,
     if len(kept) < target_rows:
         # safety net: second pass with a different seed
         second_pass = True
-        seqs2, _ = generate_rows(checkpoint_path, target_rows * 2,
-                                temperature=temperature, seed=seed + 1,
-                                device=device, batch_size=batch_size)
+        rows_raw2, _ = generate_typed_rows(checkpoint_path, target_rows * 2,
+                                           temperature=temperature, seed=seed + 1,
+                                           device=device, batch_size=batch_size)
+        seqs2 = typed_to_lines(rows_raw2)
         valid2, v2 = validate_rows(seqs2, df)
         if plausibility_factor > 0:
             valid2, _ = plausibility_filter(valid2, df, plausibility_factor)
         kept2, leak2 = leakage_filter(valid2, df,
                                       exact_row_match=not disable_row_leak,
-                                      string_value_match=not disable_string_leak)
+                                      string_value_match=not disable_string_leak,
+                                      free_text_cols=free_text_cols)
         kept = kept + kept2
         v_report = {"total": v_report["total"] + v2["total"],
                     "valid": v_report["valid"] + v2["valid"],
@@ -116,7 +129,7 @@ def _generate_and_filter(checkpoint_path, data_csv, target_rows, out_csv,
 
 def _cmd_train(args):
     args.device = args.device or _device()
-    Trainer(args.data, args).train()
+    TypedTrainer(args.data, args).train()
     return {"checkpoint": args.out}
 
 
@@ -142,7 +155,7 @@ def _cmd_run(args):
     args.rows = args.train_rows
     args.device = args.device or _device()
     out_csv = args.out_csv or os.path.join(os.path.dirname(args.out) or ".", "synthetic.csv")
-    Trainer(args.data, args).train()
+    TypedTrainer(args.data, args).train()
     return _generate_and_filter(
         args.out, args.data, target_rows, out_csv,
         overshoot_factor=args.overshoot_factor,

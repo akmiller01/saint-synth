@@ -78,7 +78,8 @@ def _detect_kinds(df):
     return kinds
 
 
-def leakage_filter(valid_rows, df, exact_row_match=True, string_value_match=True):
+def leakage_filter(valid_rows, df, exact_row_match=True, string_value_match=True,
+                   free_text_cols=None):
     """Filter out rows that look like they leaked input data.
 
     A row is dropped if:
@@ -89,16 +90,17 @@ def leakage_filter(valid_rows, df, exact_row_match=True, string_value_match=True
     """
     columns = list(df.columns)
     kinds = _detect_kinds(df)
+    if free_text_cols is None:
+        free_text_cols = [col for col, k in zip(columns, kinds) if k == "string"]
 
     # normalize real rows
     real_rows = set()
-    string_values = {col: set() for col, k in zip(columns, kinds) if k == "string"}
+    string_values = {col: set() for col in free_text_cols}
     for _, row in df.iterrows():
         cells = [str(v).strip() for v in row]
         real_rows.add(tuple(cells))
-        for col, k, cell in zip(columns, kinds, cells):
-            if k == "string":
-                string_values[col].add(cell)
+        for col in free_text_cols:
+            string_values[col].add(cells[columns.index(col)])
 
     kept = []
     n_exact = 0
@@ -110,8 +112,9 @@ def leakage_filter(valid_rows, df, exact_row_match=True, string_value_match=True
             continue
         leaked = False
         if string_value_match:
-            for col, k, cell in zip(columns, kinds, cells):
-                if k == "string" and cell in string_values[col]:
+            for col in free_text_cols:
+                cell = cells[columns.index(col)]
+                if cell in string_values[col]:
                     leaked = True
                     break
         if leaked:
