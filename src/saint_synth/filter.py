@@ -127,6 +127,31 @@ def leakage_filter(valid_rows, df, exact_row_match=True, string_value_match=True
     return kept, report
 
 
+def plausibility_filter(valid_rows, df, factor=2.0):
+    """Drop rows where any numeric cell exceeds factor times the real max.
+
+    Returns (kept_rows, report).
+    """
+    kinds = _detect_kinds(df)
+    real_max = {col: float(df[col].max()) for col, k in zip(df.columns, kinds) if k == "numeric"}
+    kept = []
+    n_dropped = 0
+    for cells in valid_rows:
+        ok = True
+        for col, k, cell in zip(df.columns, kinds, cells):
+            if k != "numeric":
+                continue
+            v = float(cell.strip())
+            if v > factor * real_max[col]:
+                ok = False
+                break
+        if ok:
+            kept.append(cells)
+        else:
+            n_dropped += 1
+    return kept, {"plausibility_factor": factor, "dropped": n_dropped}
+
+
 def trim(rows, target_n, seed=42):
     """Shuffle deterministically and keep the first target_n rows."""
     import random
