@@ -94,9 +94,9 @@ def bin_edges_array(spec):
     return np.array(spec["bin_edges"], dtype=np.float64)
 
 
-def bin_index(spec, v):
+def bin_index(spec, z):
     edges = bin_edges_array(spec)
-    idx = np.searchsorted(edges, float(v), side="right") - 1
+    idx = np.searchsorted(edges, float(z), side="right") - 1
     return int(np.clip(idx, 0, spec["n_bins"] - 1))
 
 
@@ -116,15 +116,6 @@ def flat_cat_table(nontext_specs):
 # ---------------------------------------------------------------------------
 # Building blocks (saint style)
 # ---------------------------------------------------------------------------
-
-class Residual(nn.Module):
-    def __init__(self, fn):
-        super().__init__()
-        self.fn = fn
-
-    def forward(self, x, **kwargs):
-        return self.fn(x, **kwargs) + x
-
 
 class PreNorm(nn.Module):
     def __init__(self, dim, fn):
@@ -191,12 +182,12 @@ class Attention(nn.Module):
 class Block(nn.Module):
     def __init__(self, dim, heads, dim_head, attn_dropout, ff_dropout, causal=True):
         super().__init__()
-        self.attn = PreNorm(dim, Residual(Attention(dim, heads, dim_head, attn_dropout, causal=causal)))
-        self.ff = PreNorm(dim, Residual(FeedForward(dim, 4, ff_dropout)))
+        self.attn = PreNorm(dim, Attention(dim, heads, dim_head, attn_dropout, causal=causal))
+        self.ff = PreNorm(dim, FeedForward(dim, 4, ff_dropout))
 
     def forward(self, x, key_mask=None):
-        x = self.attn(x, key_mask=key_mask)
-        x = self.ff(x)
+        x = x + self.attn(x, key_mask=key_mask)
+        x = x + self.ff(x)
         return x
 
 
@@ -269,7 +260,9 @@ class TypedEncoder(nn.Module):
         x = torch.stack(e, dim=1)
         pos = torch.arange(self.n_cells, device=x.device)
         x = x + self.col_embeds.weight[pos]
-        mask_tok = self.mask_token[None, None, :].expand(x.shape[0], self.n_cells, self.dim)
+        # masked cells keep their position (column identity) but lose their content
+        mask_tok = self.mask_token[None, None, :] + self.col_embeds.weight[pos][None, :, :]
+        mask_tok = mask_tok.expand(x.shape[0], self.n_cells, self.dim)
         x = torch.where(mask.unsqueeze(-1), mask_tok, x)
         for block in self.blocks:
             x = block(x)
@@ -388,12 +381,13 @@ class TypedTrainer:
         return values, target_numeric, target_categorical
 
     def _mask_for_batch(self, b, device):
-        u = torch.rand(b, device=device) * (self.args.mask_max_frac - self.args.mask_min_frac) + self.args.mask_min_frac
-        k = torch.clamp(torch.round(u * self.n_nontext).long(), 1, self.n_nontext)
+        # commit a random prefix of cells, mask the suffix; supervise exactly
+        # the first masked cell — exactly the decode-time commitment pattern
+        commit = torch.randint(0, self.n_nontext, (b,), dtype=torch.long, device=device)
         mask = torch.zeros(b, self.n_nontext, dtype=torch.bool, device=device)
         for i in range(b):
-            idx = torch.randperm(self.n_nontext, device=device)[:k[i]]
-            mask[i, idx] = True
+            m = int(commit[i])
+            mask[i, m:] = True
         return mask
 
     def _loss_on_batch(self, model, rows, device):
@@ -409,8 +403,8 @@ class TypedTrainer:
             n_j = int(m.sum())
             if n_j == 0:
                 continue
-            lg = logits[j][m]
             s = self.nontext_specs[j]
+            lg = logits[j][m]
             target = target_numeric[j][m] if s["kind"] == "numeric" else target_categorical[j][m]
             total += F.cross_entropy(lg, target, reduction="sum")
             n += n_j
@@ -463,6 +457,7 @@ class TypedTrainer:
     # -- train --------------------------------------------------------------
 
     def train(self):
+        torch.manual_seed(self.args.seed)
         device = torch.device(self.args.device if torch.cuda.is_available() else "cpu")
         print(f"device: {device}")
         rng = np.random.default_rng(self.args.seed)
@@ -564,8 +559,6 @@ class TypedTrainer:
                 "attn_dropout": self.args.attn_dropout,
                 "ff_dropout": self.args.ff_dropout,
                 "cat_threshold": self.args.cat_threshold,
-                "mask_min_frac": self.args.mask_min_frac,
-                "mask_max_frac": self.args.mask_max_frac,
                 "text_max_seq_len": self.args.text_max_seq_len,
             },
             "columns": self.columns,

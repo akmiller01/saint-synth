@@ -168,7 +168,7 @@ def write_csv(rows, columns, path, header=None):
     """Write a list of cell-lists to a CSV with the given header."""
     header = header or columns
     import os
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with open(path, "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(header)

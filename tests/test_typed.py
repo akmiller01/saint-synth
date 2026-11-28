@@ -99,8 +99,6 @@ def _args(tmp_path, out):
         force_finish=False,
         n_bins=8,
         cat_threshold=5,
-        mask_min_frac=0.15,
-        mask_max_frac=0.9,
         text_max_seq_len=64,
     )
 

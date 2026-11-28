@@ -22,10 +22,6 @@ def _add_train_args(p):
     p.add_argument("--n-bins", type=int, default=64, help="Numeric quantile bins")
     p.add_argument("--cat-threshold", type=int, default=50,
                    help="Categorical threshold on cardinality (typed model)")
-    p.add_argument("--mask-min-frac", type=float, default=0.15,
-                   help="Min per-row cell mask density (typed model)")
-    p.add_argument("--mask-max-frac", type=float, default=0.9,
-                   help="Max per-row cell mask density (typed model)")
     p.add_argument("--text-max-seq-len", type=int, default=192,
                    help="Max char sequence length for text columns (typed model)")
     p.add_argument("--val-frac", type=float, default=0.1, help="Validation fraction")
@@ -36,11 +32,11 @@ def _add_train_args(p):
     p.add_argument("--attn-dropout", type=float, default=0.1, help="Attention dropout")
     p.add_argument("--ff-dropout", type=float, default=0.1, help="Feed-forward dropout")
     p.add_argument("--batch-size", type=int, default=64, help="Rows per training batch")
-    p.add_argument("--max-steps", type=int, default=1500, help="Max training steps")
+    p.add_argument("--max-steps", type=int, default=3000, help="Max training steps")
     p.add_argument("--lr", type=float, default=1e-3, help="Learning rate")
     p.add_argument("--grad-clip", type=float, default=1.0, help="Gradient clipping")
     p.add_argument("--seed", type=int, default=42, help="Random seed")
-    p.add_argument("--patience", type=int, default=30, help="Early-stop patience (val checks)")
+    p.add_argument("--patience", type=int, default=40, help="Early-stop patience (val checks)")
     p.add_argument("--log-every", type=int, default=50, help="Log every N steps")
     p.add_argument("--val-every", type=int, default=100, help="Validate every N steps")
     p.add_argument("--force-finish", action="store_true", help="Disable early stopping")
@@ -204,7 +200,7 @@ def main(argv=None):
     p.add_argument("--temperature", type=float, default=0.8)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--gen-batch-size", type=int, default=32)
-    p.add_argument("--plausibility-factor", type=float, default=0.0,
+    p.add_argument("--plausibility-factor", type=float, default=2.0,
                    help="Drop rows whose numeric cells exceed this many x the real max (0 = off)")
     p.add_argument("--device", default=None)
     p.add_argument("--verbose", action="store_true")
@@ -222,7 +218,7 @@ def main(argv=None):
     p.add_argument("--out-csv", default=None, help="Output CSV path (default: synthetic.csv next to checkpoint)")
     p.add_argument("--overshoot-factor", type=float, default=3.0)
     p.add_argument("--temperature", type=float, default=0.8)
-    p.add_argument("--plausibility-factor", type=float, default=0.0,
+    p.add_argument("--plausibility-factor", type=float, default=2.0,
                    help="Drop rows whose numeric cells exceed this many x the real max (0 = off)")
     p.add_argument("--gen-batch-size", type=int, default=32, help="Generation batch size")
     p.add_argument("--device", default=None)
@@ -240,7 +236,10 @@ def main(argv=None):
     p.set_defaults(func=_cmd_evaluate)
 
     args = parser.parse_args(argv)
-    args.func(args)
+    try:
+        args.func(args)
+    except (ValueError, FileNotFoundError) as e:
+        parser.exit(2, f"error: {e}\n")
 
 
 if __name__ == "__main__":
